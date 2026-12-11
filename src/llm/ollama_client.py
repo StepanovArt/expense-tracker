@@ -22,6 +22,7 @@ class OllamaClient(LLMConnector):
             timeout: Timeout en segundos para la generación
         """
         self.model = model
+        self.model_name = model
         self.timeout = timeout
         logger.info(f"Cliente Ollama inicializado con modelo: {model}")
 
@@ -51,6 +52,7 @@ class OllamaClient(LLMConnector):
 
             # response['response'] contiene el texto generado
             response_text = response['response']
+            self.last_raw = response_text
             logger.debug(f"Respuesta de Ollama: {response_text}")
 
             # Extraer y parsear JSON

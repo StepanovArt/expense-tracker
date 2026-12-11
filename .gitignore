@@ -57,3 +57,7 @@ htmlcov/
 # uv
 .uv/
 uv.lock
+
+# Base local y basura pendiente de borrar
+data/
+_to_delete/

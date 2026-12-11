@@ -5,6 +5,10 @@ from abc import ABC, abstractmethod
 class LLMConnector(ABC):
     """Interfaz común para todos los conectores LLM."""
 
+    # Texto crudo de la última respuesta del modelo, para el registro en llm_calls
+    last_raw: str = ''
+    model_name: str = ''
+
     @abstractmethod
     def generate(self, prompt: str) -> list:
         """

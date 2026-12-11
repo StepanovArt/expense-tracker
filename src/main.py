@@ -8,8 +8,11 @@ from telegram.ext import Application, CommandHandler, MessageHandler, filters
 from src.config import Config
 from src.utils.logger import setup_logger
 from src.llm.factory import create_llm_connector
+from src.storage.db import ExpenseDB
 from src.storage.sheets_client import SheetsClient
-from src.bot.telegram_handler import start_command, help_command, handle_message, error_handler
+from src.bot.telegram_handler import (
+    start_command, help_command, week_command, month_command, handle_message, error_handler,
+)
 
 
 logger = None
@@ -34,15 +37,19 @@ def main():
         logger.info(f"Inicializando conector LLM ({config.llm_connector})...")
         llm_client = create_llm_connector(config)
 
-        logger.info(
-            f"Inicializando cliente Google Sheets (spreadsheet: {config.spreadsheet_id})..."
-        )
-        sheets_client = SheetsClient(
-            spreadsheet_id=config.spreadsheet_id,
-            sheet_name=config.sheet_name,
-            credentials_path=config.google_credentials_path,
-            credentials_json=config.google_credentials_json,
-        )
+        logger.info(f"Abriendo base SQLite: {config.db_path}")
+        db = ExpenseDB(config.db_path)
+
+        # Espejo opcional en Google Sheets
+        sheets_client = None
+        if config.spreadsheet_id:
+            logger.info(f"Espejo en Google Sheets activado (spreadsheet: {config.spreadsheet_id})")
+            sheets_client = SheetsClient(
+                spreadsheet_id=config.spreadsheet_id,
+                sheet_name=config.sheet_name,
+                credentials_path=config.google_credentials_path,
+                credentials_json=config.google_credentials_json,
+            )
 
         logger.info("Configurando bot de Telegram...")
 
@@ -52,6 +59,9 @@ def main():
         # Almacenar clientes y configuración en bot_data para acceso en handlers
         application.bot_data["llm_connector"] = llm_client
         application.bot_data["sheets_client"] = sheets_client
+        application.bot_data["db"] = db
+        application.bot_data["timezone"] = config.timezone
+        application.bot_data["currency"] = config.currency
         application.bot_data["categories"] = config.expense_categories
         application.bot_data["category_descriptions"] = config.expense_category_descriptions
 
@@ -59,6 +69,8 @@ def main():
         user_filter = filters.User(user_id=[config.allowed_user_id])
         application.add_handler(CommandHandler("start", start_command, filters=user_filter))
         application.add_handler(CommandHandler("help", help_command, filters=user_filter))
+        application.add_handler(CommandHandler("semana", week_command, filters=user_filter))
+        application.add_handler(CommandHandler("mes", month_command, filters=user_filter))
         application.add_handler(
             MessageHandler(filters.TEXT & ~filters.COMMAND & user_filter, handle_message)
         )
@@ -80,7 +92,6 @@ def main():
         logger.info("Presiona Ctrl+C para detener el bot") 
 
         application.run_polling(
-            poll_interval=30.0,
             timeout=30,
             drop_pending_updates=False,
             allowed_updates=Update.ALL_TYPES,

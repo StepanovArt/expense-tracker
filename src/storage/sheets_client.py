@@ -1,4 +1,4 @@
-"""Cliente para interactuar con Google Sheets."""
+"""Espejo opcional de los gastos en Google Sheets (la fuente de verdad es SQLite)."""
 import json
 import logging
 import time
@@ -116,7 +116,7 @@ class SheetsClient:
 
             # Agregar fila al final de la hoja
             row = [fecha, descripcion, categoria, monto]
-            self.worksheet.append_row(row, value_input_option='USER_ENTERED')
+            self.worksheet.append_row(row, value_input_option='RAW')
 
             logger.info("Gasto registrado exitosamente en Google Sheets")
 
@@ -124,55 +124,16 @@ class SheetsClient:
             logger.error(f"Error al escribir en Google Sheets: {e}")
             raise GoogleSheetsError(f"Error al registrar gasto en Sheets: {e}")
 
-    def get_spending_stats(self) -> dict:
+    def read_rows_unformatted(self) -> list:
         """
-        Lee todas las filas de la hoja y devuelve estadísticas para el mes
-        y la semana calendario actual (lunes–domingo), en un solo recorrido.
-
-        Returns:
-            Dict con:
-              'month_total'   float
-              'week_total'    float
-              'by_category'   dict categoria -> float  (totales del mes)
+        Lee todas las filas sin formato de visualización: las fechas llegan como
+        número de serie de Sheets y los montos como números. Así no dependemos de
+        la configuración regional de la planilla. Se usa solo para importar historial.
         """
-        from datetime import date, timedelta
-        today = date.today()
-        current_month = today.strftime('%Y-%m')
-        week_start = today - timedelta(days=today.weekday())   # lunes
-        week_end = week_start + timedelta(days=6)              # domingo
-
         try:
-            all_rows = self.worksheet.get_all_values()
-            month_total = 0.0
-            week_total = 0.0
-            by_category: dict[str, float] = {}
-
-            for row in all_rows:
-                if len(row) < 4:
-                    continue
-                fecha_str, categoria, monto_str = row[0], row[2], row[3]
-                if not fecha_str.startswith(current_month):
-                    continue
-                try:
-                    monto = float(monto_str)
-                    row_date = date.fromisoformat(fecha_str)
-                except (ValueError, TypeError):
-                    continue
-
-                month_total += monto
-                by_category[categoria] = by_category.get(categoria, 0.0) + monto
-
-                if week_start <= row_date <= week_end:
-                    week_total += monto
-
-            return {
-                'month_total': month_total,
-                'week_total': week_total,
-                'by_category': by_category,
-            }
+            return self.worksheet.get_all_values(value_render_option='UNFORMATTED_VALUE')
         except Exception as e:
-            logger.error(f"Error al obtener estadísticas: {e}")
-            return {'month_total': 0.0, 'week_total': 0.0, 'by_category': {}}
+            raise GoogleSheetsError(f"Error al leer la planilla: {e}")
 
     @rate_limit(max_calls=50, period=60)
     def append_expenses(self, expenses: list) -> None:
@@ -191,7 +152,7 @@ class SheetsClient:
                 [e['fecha'], e['descripcion'], e['categoria'], e['monto']]
                 for e in expenses
             ]
-            self.worksheet.append_rows(rows, value_input_option='USER_ENTERED')
+            self.worksheet.append_rows(rows, value_input_option='RAW')
             logger.info(f"{len(expenses)} gastos registrados exitosamente en Google Sheets")
         except Exception as e:
             logger.error(f"Error al escribir en Google Sheets: {e}")

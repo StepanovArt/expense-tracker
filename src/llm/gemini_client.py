@@ -2,7 +2,7 @@
 import json
 import re
 import logging
-import google.generativeai as genai
+from google import genai
 from src.llm.base import LLMConnector
 from src.utils.exceptions import GeminiConnectionError, GeminiInvalidJSONError
 
@@ -21,8 +21,8 @@ class GeminiClient(LLMConnector):
             api_key: API key de Google Gemini
             model: Nombre del modelo (ej: "gemini-2.0-flash")
         """
-        genai.configure(api_key=api_key)
-        self.model = genai.GenerativeModel(model)
+        # SDK actual google-genai (google-generativeai está discontinuado)
+        self.client = genai.Client(api_key=api_key)
         self.model_name = model
         logger.info(f"Cliente Gemini inicializado con modelo: {model}")
 
@@ -42,8 +42,9 @@ class GeminiClient(LLMConnector):
         """
         try:
             logger.debug(f"Enviando prompt a Gemini (modelo: {self.model_name})")
-            response = self.model.generate_content(prompt)
+            response = self.client.models.generate_content(model=self.model_name, contents=prompt)
             response_text = response.text
+            self.last_raw = response_text
             logger.debug(f"Respuesta de Gemini: {response_text}")
             return self._extract_json_from_text(response_text)
 

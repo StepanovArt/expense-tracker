@@ -9,7 +9,8 @@ dependencies = [
     "ollama",
     "python-dotenv>=1.0.1",
     "python-dateutil>=2.9.0",
-    "google-generativeai>=0.8.6",
+    "google-genai>=1.0.0",
+    "tzdata",
 ]
 
 [project.optional-dependencies]

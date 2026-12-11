@@ -1,9 +1,14 @@
 """Constructor de prompts para Ollama con contexto temporal."""
-from datetime import datetime
+from datetime import date, datetime
+
+# Subir la versión cuando cambia el texto del prompt: queda guardada en llm_calls
+PROMPT_VERSION = "v2"
 
 
-def build_prompt(user_message: str, categories: list, category_descriptions: dict = None) -> str:
-    today = datetime.now().strftime("%Y-%m-%d")
+def build_prompt(user_message: str, categories: list, category_descriptions: dict = None,
+                 today: date = None) -> str:
+    # "Hoy" se pasa desde fuera en la zona horaria del usuario; el reloj del servidor puede estar en UTC
+    today = (today or datetime.now().date()).strftime("%Y-%m-%d")
 
     if category_descriptions:
         category_lines = '\n'.join(

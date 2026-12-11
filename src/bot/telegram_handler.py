@@ -1,306 +1,192 @@
 """Handlers del bot de Telegram."""
+import asyncio
 import logging
+import time
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
 from telegram import Update
 from telegram.ext import ContextTypes
-from src.llm.prompt_builder import build_prompt
+
+from src.llm.prompt_builder import build_prompt, PROMPT_VERSION
 from src.llm.base import LLMConnector
-from src.storage.sheets_client import SheetsClient
-from src.utils.validators import validate_expense_data, validate_expense_list
+from src.storage.db import ExpenseDB, summary
+from src.utils.validators import validate_expense_list
 from src.utils.exceptions import (
     OllamaConnectionError,
     OllamaInvalidJSONError,
     GeminiConnectionError,
     GeminiInvalidJSONError,
-    InvalidExpenseDataError,
-    GoogleSheetsError
 )
 
 
 logger = logging.getLogger('telegram-bot-gastos-llm')
 
+_MONTHS_ES = [
+    '', 'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
+    'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'
+]
+
+
+def today_local(bot_data: dict) -> date:
+    """Fecha de hoy en la zona horaria del usuario, no la del servidor."""
+    return datetime.now(ZoneInfo(bot_data['timezone'])).date()
+
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """
-    Handler para el comando /start.
-
-    Args:
-        update: Update de Telegram
-        context: Contexto del bot
-    """
-    welcome_message = """¡Hola! 👋
-
-Soy tu asistente personal de gastos. Escríbeme tus gastos como quieras y los registro automáticamente en tu planilla.
-
-📝 Ejemplos:
-• "super 45"
-• "taxi 12 ayer"
-• "spotify y chatgpt 30 en total"
-• "cena con amigos 80 el viernes"
-
-Podés mandar varios gastos en un solo mensaje, cada uno se registra por separado.
-
-/help — categorías disponibles"""
-
-    await update.message.reply_text(welcome_message)
-    logger.info(f"Comando /start recibido de usuario {update.effective_user.id}")
+    await update.message.reply_text(
+        "¡Hola! 👋\n\n"
+        "Escribime tus gastos como quieras y los registro.\n\n"
+        "📝 Ejemplos:\n"
+        "• \"super 45\"\n"
+        "• \"taxi 12 ayer\"\n"
+        "• \"spotify y chatgpt 30 en total\"\n\n"
+        "/semana — gastos de esta semana\n"
+        "/mes — gastos de este mes por categoría\n"
+        "/help — categorías"
+    )
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """
-    Handler para el comando /help.
-
-    Args:
-        update: Update de Telegram
-        context: Contexto del bot
-    """
     categories = context.bot_data.get('categories', [])
-    category_descriptions = context.bot_data.get('category_descriptions', {})
+    descriptions = context.bot_data.get('category_descriptions', {})
+    lines = '\n'.join(
+        f'• {c} — {descriptions[c]}' if c in descriptions else f'• {c}' for c in categories
+    )
+    await update.message.reply_text(
+        f"ℹ️ Ayuda\n\n📂 Categorías:\n{lines}\n\n"
+        "💡 No hace falta escribir la categoría. Sin fecha asume hoy.\n"
+        "/semana y /mes muestran los totales."
+    )
 
-    if category_descriptions:
-        categories_lines = '\n'.join(
-            f'• {cat} — {category_descriptions[cat]}' if cat in category_descriptions else f'• {cat}'
-            for cat in categories
-        )
-    else:
-        categories_lines = '\n• '.join(categories)
-        categories_lines = '• ' + categories_lines
 
-    help_message = f"""ℹ️ Ayuda
+async def week_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    db: ExpenseDB = context.bot_data['db']
+    today = today_local(context.bot_data)
+    stats = await asyncio.to_thread(summary, db, today)
+    currency = context.bot_data['currency']
+    w_cats = await asyncio.to_thread(db.by_category, stats['week_start'], stats['week_end'])
+    lines = [
+        f"📅 Semana {stats['week_start']:%d.%m}–{stats['week_end']:%d.%m}: "
+        f"{currency} {stats['week_total']:,.2f}"
+    ]
+    for cat, amount in w_cats.items():
+        lines.append(f"  • {cat}: {currency} {amount:,.2f}")
+    await update.message.reply_text('\n'.join(lines))
 
-📂 Categorías:
-{categories_lines}
 
-💡 Consejos:
-• No hace falta escribir la categoría, el bot la infiere
-• Si no ponés fecha, asume hoy
-• Varios gastos en un mensaje → cada uno en su fila"""
-
-    await update.message.reply_text(help_message)
-    logger.info(f"Comando /help recibido de usuario {update.effective_user.id}")
+async def month_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    db: ExpenseDB = context.bot_data['db']
+    today = today_local(context.bot_data)
+    stats = await asyncio.to_thread(summary, db, today)
+    await update.message.reply_text(
+        "📊 Totales" + format_stats(stats, today, context.bot_data['currency'])
+    )
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handler para mensajes de texto con gastos."""
-    user_id = update.effective_user.id
-    logger.info(f"Mensaje recibido del usuario {user_id}")
+    """Flujo: prompt → LLM → validar → SQLite → espejo en Sheets → respuesta con totales."""
+    user_message = update.message.text
+    bot_data = context.bot_data
+    llm: LLMConnector = bot_data['llm_connector']
+    db: ExpenseDB = bot_data['db']
+    currency = bot_data['currency']
+    today = today_local(bot_data)
 
-    await update.message.reply_text("⏳ Procesando tu mensaje, puede tardar un momento...")
-    await handle_text_message(update.message.text, update, context)
+    logger.info(f"Mensaje del usuario {update.effective_user.id}: {user_message}")
+    await update.message.chat.send_action(action="typing")
 
+    prompt = build_prompt(user_message, bot_data['categories'],
+                          bot_data.get('category_descriptions', {}), today=today)
 
-async def handle_text_message(user_message, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """
-    Handler para mensajes de texto con gastos.
-
-    Este es el flujo completo:
-    1. Construir prompt con fecha actual
-    2. Generar respuesta con Ollama
-    3. Validar datos extraídos
-    4. Guardar en Google Sheets
-    5. Confirmar al usuario
-
-    Args:
-        user_message: String mensaje del usuario
-        update: Update de Telegram
-        context: Contexto del bot
-    """
-    user_id = update.effective_user.id
-
-    logger.info(f"Mensaje del usuario {user_id}: {user_message}")
-
-    # Obtener clientes del contexto
-    llm_connector: LLMConnector = context.bot_data['llm_connector']
-    sheets_client: SheetsClient = context.bot_data['sheets_client']
-    categories = context.bot_data['categories']
-    category_descriptions = context.bot_data.get('category_descriptions', {})
-
+    # 1. LLM (llamada bloqueante → hilo aparte para no frenar el bot)
+    llm.last_raw = ''
+    started = time.monotonic()
     try:
-        # Enviar indicador de "escribiendo..."
-        await update.message.chat.send_action(action="typing")
+        expenses = await asyncio.to_thread(llm.generate, prompt)
+        llm_error = ''
+    except (OllamaConnectionError, GeminiConnectionError, OllamaInvalidJSONError, GeminiInvalidJSONError) as e:
+        expenses, llm_error = None, str(e)
+    latency_ms = int((time.monotonic() - started) * 1000)
 
-        # 1. Construir prompt con fecha actual
-        prompt = build_prompt(user_message, categories, category_descriptions)
-
-        # 2. Generar respuesta del LLM (ahora devuelve lista)
-        expenses = llm_connector.generate(prompt)
-        logger.debug(f"Datos extraídos: {expenses}")
-
-        # 3. Validar cada gasto individualmente
-        validation_results = validate_expense_list(expenses, categories)
-        valid_expenses = [item for item, err in validation_results if item is not None]
-        errors = [err for _, err in validation_results if err is not None]
-
-        if not valid_expenses:
-            error_detail = '\n'.join(f"• {e}" for e in errors)
-            logger.warning(f"Todos los gastos inválidos: {errors}")
-            await update.message.reply_text(
-                f"❌ No se pudo registrar ningún gasto:\n{error_detail}\n\n"
-                f"💡 Intenta reformular tu mensaje con monto y categoría claros."
-            )
-            return
-
-        # 4. Guardar en Google Sheets en un solo llamado API
-        sheets_client.append_expenses(valid_expenses)
-
-        # 5. Obtener estadísticas (desde caché, sin llamada extra a Sheets)
-        monthly_stats = _update_stats_cache(context.bot_data, sheets_client, valid_expenses)
-
-        # 6. Confirmar al usuario (con advertencia de parciales si aplica)
-        confirmation_message = format_confirmation_message_list(valid_expenses)
-        if errors:
-            error_detail = '\n'.join(f"• {e}" for e in errors)
-            confirmation_message += f"\n\n⚠️ No se registraron:\n{error_detail}"
-
-        confirmation_message += format_monthly_stats(monthly_stats)
-
-        await update.message.reply_text(confirmation_message)
-
-        logger.info(
-            f"Gastos para usuario {user_id}: {len(valid_expenses)} registrados, {len(errors)} inválidos"
-        )
-
-    except (OllamaConnectionError, GeminiConnectionError):
-        error_msg = "❌ Error de conexión con el LLM.\n🔧 El servicio no está disponible. Intenta más tarde."
-        await update.message.reply_text(error_msg)
-        logger.error("Error de conexión con el conector LLM")
-
-    except (OllamaInvalidJSONError, GeminiInvalidJSONError):
-        error_msg = (
-            "❌ No pude entender tu mensaje.\n\n"
-            "💡 Intenta ser más específico:\n"
-            "• 'Compré [cosa] por [monto] AED'\n"
-            "• 'Gasté [monto] en [categoría]'"
-        )
-        await update.message.reply_text(error_msg)
-        logger.error("JSON inválido desde el conector LLM")
-
-    except GoogleSheetsError as e:
-        error_msg = f"❌ Error al guardar en Google Sheets.\n🔧 {str(e)}"
-        await update.message.reply_text(error_msg)
-        logger.error(f"Error de Google Sheets: {e}")
-
-    except Exception as e:
-        error_msg = "❌ Ocurrió un error inesperado.\n🔧 Intenta nuevamente más tarde."
-        await update.message.reply_text(error_msg)
-        logger.exception(f"Error inesperado: {e}")
-
-
-def _update_stats_cache(bot_data: dict, sheets_client, new_expenses: list) -> dict:
-    """
-    Возвращает актуальную статистику, обновляя кэш инкрементально.
-
-    Полный перечит Sheets делается только при первом запросе или при смене
-    месяца/недели. В остальных случаях просто прибавляем новые расходы к кэшу.
-    """
-    from datetime import date, timedelta
-    today = date.today()
-    current_month = today.strftime('%Y-%m')
-    week_start = today - timedelta(days=today.weekday())
-
-    cache = bot_data.get('stats_cache')
-    cache_stale = (
-        cache is None
-        or cache.get('cached_month') != current_month
-        or cache.get('cached_week_start') != week_start
+    # 2. Registrar la llamada: base para mejorar el prompt más adelante
+    llm_call_id = await asyncio.to_thread(
+        db.log_llm_call, llm.model_name, PROMPT_VERSION, user_message,
+        llm.last_raw, latency_ms, expenses is not None, llm_error,
     )
 
-    if cache_stale:
-        stats = sheets_client.get_spending_stats()
-        bot_data['stats_cache'] = {
-            **stats,
-            'cached_month': current_month,
-            'cached_week_start': week_start,
-        }
-        cache = bot_data['stats_cache']
-    else:
-        week_end = week_start + timedelta(days=6)
-        for e in new_expenses:
-            try:
-                expense_date = date.fromisoformat(e['fecha'])
-                monto = float(e['monto'])
-            except (ValueError, TypeError):
-                continue
-            if not e['fecha'].startswith(current_month):
-                continue
-            cache['month_total'] = cache.get('month_total', 0.0) + monto
-            cat = e['categoria']
-            cache['by_category'][cat] = cache['by_category'].get(cat, 0.0) + monto
-            if week_start <= expense_date <= week_end:
-                cache['week_total'] = cache.get('week_total', 0.0) + monto
+    if expenses is None:
+        await update.message.reply_text(
+            "❌ No pude entender o procesar el mensaje.\n"
+            f"🔧 {llm_error[:200]}\n\n💡 Probá con: \"[qué] [monto]\", por ejemplo \"taxi 25\"."
+        )
+        return
 
-    return {
-        'month_total': cache['month_total'],
-        'week_total': cache['week_total'],
-        'by_category': dict(cache['by_category']),
-    }
+    # 3. Validar cada gasto por separado
+    results = validate_expense_list(expenses, bot_data['categories'])
+    valid = [item for item, err in results if item is not None]
+    errors = [err for _, err in results if err is not None]
+    if not valid:
+        detail = '\n'.join(f"• {e}" for e in errors)
+        await update.message.reply_text(f"❌ No se pudo registrar ningún gasto:\n{detail}")
+        return
+
+    # 4. Guardar en SQLite: si falla, el usuario lo ve
+    try:
+        await asyncio.to_thread(db.add_expenses, valid, user_message, currency, 'telegram', llm_call_id)
+    except Exception as e:
+        logger.exception("Error al guardar en SQLite")
+        await update.message.reply_text(f"❌ No se guardó el gasto: {e}")
+        return
+
+    # 5. Espejo en Sheets: opcional, un fallo no pierde el gasto
+    warning = ''
+    sheets = bot_data.get('sheets_client')
+    if sheets is not None:
+        try:
+            await asyncio.to_thread(sheets.append_expenses, valid)
+        except Exception as e:
+            logger.error(f"Espejo en Sheets falló: {e}")
+            warning = "\n\n⚠️ Guardado en la base, pero no en la planilla."
+
+    # 6. Respuesta con totales de semana y mes
+    stats = await asyncio.to_thread(summary, db, today)
+    message = format_confirmation(valid, currency)
+    if errors:
+        message += "\n\n⚠️ No se registraron:\n" + '\n'.join(f"• {e}" for e in errors)
+    message += format_stats(stats, today, currency) + warning
+    await update.message.reply_text(message)
 
 
-def format_confirmation_message_list(expenses: list) -> str:
-    """
-    Formatea el mensaje de confirmación para uno o varios gastos.
-
-    Args:
-        expenses: Lista de dicts con monto, categoria, fecha, descripcion
-
-    Returns:
-        Mensaje de confirmación formateado
-    """
+def format_confirmation(expenses: list, currency: str = 'AED') -> str:
     if len(expenses) == 1:
         e = expenses[0]
-        return (
-            f"✅ Gasto registrado correctamente\n\n"
-            f"💰 Monto: AED {e['monto']:.2f}\n"
-            f"📂 Categoría: {e['categoria']}\n"
-            f"📅 Fecha: {e['fecha']}\n"
-            f"📝 Descripción: {e['descripcion']}\n\n"
-            f"Registro completado en Google Sheets ✨"
-        )
-
-    lines = [f"✅ {len(expenses)} gastos registrados en Google Sheets ✨\n"]
+        return (f"✅ {currency} {float(e['monto']):,.2f} — {e['categoria']}\n"
+                f"📅 {e['fecha']} · 📝 {e['descripcion']}")
+    lines = [f"✅ {len(expenses)} gastos registrados"]
     for e in expenses:
-        lines.append(f"• AED {e['monto']:.2f} — {e['categoria']} ({e['fecha']}): {e['descripcion']}")
+        lines.append(f"• {currency} {float(e['monto']):,.2f} — {e['categoria']} ({e['fecha']}): {e['descripcion']}")
     return '\n'.join(lines)
 
 
-def format_monthly_stats(stats: dict) -> str:
-    """
-    Formatea un bloque de estadísticas (semana + mes) para añadir al mensaje de confirmación.
-
-    Args:
-        stats: Dict con 'month_total', 'week_total', 'by_category'
-               devuelto por SheetsClient.get_spending_stats()
-
-    Returns:
-        Bloque de texto listo para concatenar al mensaje de confirmación
-    """
-    from datetime import date
-    _MONTHS_ES = [
-        '', 'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
-        'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'
-    ]
-    month_total = stats.get('month_total', 0.0)
-    week_total = stats.get('week_total', 0.0)
-    by_category = stats.get('by_category', {})
-
-    if month_total == 0:
-        return ''
-
-    month_name = _MONTHS_ES[date.today().month]
+def format_stats(stats: dict, today: date, currency: str = 'AED') -> str:
+    """Bloque de totales. Siempre muestra semana y mes, aunque sean 0."""
     lines = [
-        f"\n\n📊 Estadísticas",
-        f"  📅 Esta semana: AED {week_total:,.2f}",
-        f"  🗓 Este mes ({month_name}): AED {month_total:,.2f}",
+        "\n",
+        f"📅 Esta semana ({stats['week_start']:%d.%m}–{stats['week_end']:%d.%m}): {currency} {stats['week_total']:,.2f}",
+        f"🗓 Este mes ({_MONTHS_ES[today.month]}): {currency} {stats['month_total']:,.2f}",
     ]
-    if by_category:
-        lines.append("  ─────────────────")
-        sorted_cats = sorted(by_category.items(), key=lambda x: x[1], reverse=True)
-        for cat, amount in sorted_cats:
-            lines.append(f"  • {cat}: AED {amount:,.2f}")
+    if stats['by_category']:
+        for cat, amount in stats['by_category'].items():
+            lines.append(f"  • {cat}: {currency} {amount:,.2f}")
     return '\n'.join(lines)
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """
-    Manejador global para excepciones no capturadas.
-    """
-    logger.error("Excepción no manejada capturada por el manejador global:", exc_info=context.error)
+    """Último recurso: loguear y avisar en el chat para que el error no pase inadvertido."""
+    logger.error("Excepción no manejada:", exc_info=context.error)
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text(f"❌ Error inesperado: {context.error}")
+        except Exception:
+            pass

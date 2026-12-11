@@ -1,14 +1,15 @@
 [Unit]
 Description=Telegram Expense Tracker Bot
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-User=pi
-WorkingDirectory=/home/pi/telegram-bot-gastos-llm
-Environment="PATH=/home/pi/telegram-bot-gastos-llm/.venv/bin"
+User=YOUR_USER
+WorkingDirectory=/home/YOUR_USER/telegram-bot-gastos-llm
+EnvironmentFile=/home/YOUR_USER/telegram-bot-gastos-llm/.env
 Environment="LOG_DIR=/var/log/telegram-bot-gastos-llm"
-ExecStart=/home/pi/telegram-bot-gastos-llm/.venv/bin/python run.py
+ExecStart=/home/YOUR_USER/telegram-bot-gastos-llm/.venv/bin/python run.py
 Restart=always
 RestartSec=10
 

@@ -1,6 +1,6 @@
 # Bot de Telegram para Registro de Gastos
 
-Bot de Telegram que procesa mensajes de texto en lenguaje natural sobre gastos y los registra automáticamente en Google Sheets usando Gemini como LLM. Desplegado en Railway.
+Bot de Telegram que procesa mensajes de texto en lenguaje natural sobre gastos y los guarda en una base SQLite (fuente de verdad), con espejo opcional en Google Sheets. Usa Gemini u Ollama como LLM. Corre en un VPS propio con systemd.
 
 ## 🎯 Objetivo
 
@@ -61,17 +61,19 @@ flowchart LR
     Sheets(["📊 Google Sheets"])
     Gemini(["✨ Gemini API"])
 
-    subgraph Railway ["Railway (cloud-deploy)"]
+    subgraph VPS ["VPS (systemd)"]
         direction TB
         Bot["🤖 Bot\npython-telegram-bot"]
         LLM["🧠 LLMConnector\ngemini | ollama"]
+        DB[("🗄️ SQLite\nfuente de verdad")]
     end
 
     User -->|"Texto con gastos"| Telegram
     Bot -->|"Polling"| Telegram
     Bot -->|"Texto → JSON"| LLM
     LLM -->|"gemini"| Gemini
-    Bot -->|"append_rows()"| Sheets
+    Bot -->|"INSERT + totales"| DB
+    Bot -.->|"espejo opcional"| Sheets
 ```
 
 ```mermaid
@@ -114,50 +116,50 @@ sequenceDiagram
 2. **Gemini API key** — gratuita en [aistudio.google.com](https://aistudio.google.com)
 3. **Google Cloud** con Sheets API y Drive API habilitadas
 4. **Bot de Telegram** creado via @BotFather
-5. Cuenta en [Railway](https://railway.app) (login con GitHub)
+5. Un VPS con Linux (cualquier proveedor, 1 vCPU y 1 GB alcanzan)
 
-## 🚀 Despliegue en Railway
+## 🗄️ Datos
 
-### 1. Crear Bot de Telegram
+- **SQLite (`DB_PATH`, por defecto `data/gastos.db`) es la fuente de verdad.** Tabla `expenses`: una fila por gasto con `spent_on` (fecha local), `amount`, `currency`, `category`, `description`, `raw_message`, `created_at` (UTC). Tabla `llm_calls`: cada llamada al modelo con entrada, salida, latencia y versión del prompt.
+- **Google Sheets es solo un espejo** para mirar los datos. Se escribe en modo `RAW`: la fecha queda como texto `YYYY-MM-DD` y el monto como número, sin depender de la configuración regional.
+- **"Hoy", la semana y el mes** se calculan en `TIMEZONE` (por defecto `Asia/Dubai`), no en la hora del servidor. La semana es lunes–domingo y no se corta en el cambio de mes.
+- **Gráficos:** la tabla `expenses` se lee directo con pandas, Metabase o Grafana. Ejemplo de gasto por semana:
 
-1. Abre Telegram → busca **@BotFather** → `/newbot`
-2. Copia el token
-3. Busca **@userinfobot** → envíale cualquier mensaje → copia tu user ID
+```sql
+SELECT strftime('%Y-%W', spent_on) AS semana, category, SUM(amount)
+FROM expenses GROUP BY semana, category ORDER BY semana;
+```
 
-### 2. Configurar Google Sheets
+### Importar el historial de Sheets (una vez)
 
-1. [console.cloud.google.com](https://console.cloud.google.com) → nuevo proyecto
-2. Habilitar **Google Sheets API** y **Google Drive API**
-3. IAM → Service Accounts → crear → descargar JSON de credenciales
-4. Crear una Google Sheet y compartirla con el `client_email` del JSON (permiso Editor)
-5. Copiar el Spreadsheet ID de la URL: `spreadsheets/d/{ID}/edit`
+```bash
+python -m scripts.import_from_sheets          # simulación
+python -m scripts.import_from_sheets --apply  # escribe en SQLite
+```
 
-### 3. Desplegar en Railway
+## 🚀 Despliegue en un VPS
 
-1. [railway.app](https://railway.app) → Login with GitHub
-2. New Project → Deploy from GitHub repo → seleccionar este repo, rama **`cloud-deploy`**
-3. En **Variables**, configurar:
+```bash
+git clone https://github.com/StepanovArt/expense-tracker ~/telegram-bot-gastos-llm
+cd ~/telegram-bot-gastos-llm
+python3 -m venv .venv && .venv/bin/pip install -e .
+cp .env.example .env    # completar valores; credenciales de Google como archivo en el servidor
 
-| Variable | Valor |
-|----------|-------|
-| `TELEGRAM_BOT_TOKEN` | Token de @BotFather |
-| `ALLOWED_USER_ID` | Tu Telegram user ID (de @userinfobot) |
-| `LLM_CONNECTOR` | `gemini` |
-| `GEMINI_API_KEY` | API key de Google AI Studio |
-| `GEMINI_MODEL` | `gemini-2.0-flash` |
-| `GOOGLE_CREDENTIALS_JSON` | Contenido completo del JSON de credenciales (una línea) |
-| `SPREADSHEET_ID` | ID de tu Google Sheet |
-| `SHEET_NAME` | Nombre de la pestaña (ej: `Лист1`) |
-| `EXPENSE_CATEGORIES` | `Vivienda,Comida,Compras,Suscripciones,Ocio,Educacion,Personal,Otros` |
+# Servicio systemd: reemplazar YOUR_USER en la plantilla
+sed "s/YOUR_USER/$USER/g" systemd/telegram-bot-gastos-llm.service.template \
+  | sudo tee /etc/systemd/system/telegram-bot-gastos-llm.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now telegram-bot-gastos-llm
+journalctl -u telegram-bot-gastos-llm -f
+```
 
-Railway desplegará automáticamente y re-desplegará con cada push a `cloud-deploy`.
+**Backup:** la base es un solo archivo. Copia diaria con cron, por ejemplo:
+`sqlite3 data/gastos.db ".backup data/backup-$(date +%F).db"`
 
 ### Actualizar el bot
 
 ```bash
-# Hacer cambios, luego:
-git push origin cloud-deploy
-# Railway redespliega solo en ~1 minuto
+git pull && .venv/bin/pip install -e . && sudo systemctl restart telegram-bot-gastos-llm
 ```
 
 ## 💻 Ejecución local
@@ -183,6 +185,10 @@ python run.py
 
 - `/start` — mensaje de bienvenida y ejemplos
 - `/help` — categorías disponibles y consejos
+- `/semana` — total de la semana (lunes–domingo) por categoría
+- `/mes` — total de la semana y del mes, con desglose por categoría
+
+Cada gasto registrado responde con el total de la semana y del mes.
 
 ### Ejemplos de mensajes
 
@@ -205,7 +211,7 @@ El bot entiende:
 ### El bot no responde
 - Verificar que `TELEGRAM_BOT_TOKEN` no tiene espacios al inicio/fin
 - Verificar que `ALLOWED_USER_ID` es correcto (obtenerlo con @userinfobot)
-- Revisar logs en Railway → Deployments
+- Revisar logs: `journalctl -u telegram-bot-gastos-llm -f`
 
 ### Error de Google Sheets
 - Verificar que la hoja fue compartida con el `client_email` del JSON
@@ -214,7 +220,7 @@ El bot entiende:
 
 ### Error con Gemini
 - Verificar que `GEMINI_API_KEY` está configurada correctamente
-- Revisar los logs de Railway para el mensaje de error específico
+- Revisar `journalctl` para el mensaje de error específico
 
 ### Categoría no reconocida
 - El bot valida que la categoría devuelta por el LLM esté en `EXPENSE_CATEGORIES`
@@ -243,8 +249,6 @@ expense-tracker/
 │       └── exceptions.py       # Excepciones
 ├── tests/                      # Tests unitarios
 ├── Dockerfile                  # Imagen Docker
-├── Procfile                    # Comando de arranque para Railway
-├── railway.toml                # Configuración de Railway
 ├── .env.example                # Template de variables de entorno
 └── pyproject.toml              # Dependencias
 ```
@@ -252,7 +256,7 @@ expense-tracker/
 ## 🔒 Seguridad
 
 - ❌ **Nunca commitees** `.env` ni el JSON de credenciales de Google
-- ✅ En Railway, las credenciales van como variables de entorno (`GOOGLE_CREDENTIALS_JSON`), nunca como archivos
+- ✅ En el VPS, `.env` y el JSON de credenciales quedan fuera de git y con permisos solo para tu usuario (`chmod 600`)
 - ✅ **Control de acceso obligatorio**: `ALLOWED_USER_ID` es requerido; sin él el bot no arranca. El filtro se aplica a nivel de handler — mensajes de otros usuarios son ignorados sin llegar al código
 - ✅ Tu Telegram user ID lo obtenés enviando cualquier mensaje a [@userinfobot](https://t.me/userinfobot)
 

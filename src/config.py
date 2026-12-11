@@ -26,17 +26,29 @@ class Config:
         self.gemini_api_key = os.getenv('GEMINI_API_KEY', '')
         self.gemini_model = os.getenv('GEMINI_MODEL', 'gemini-2.0-flash')
 
-        # Credenciales Google: JSON inline (Railway) o ruta a archivo (local/Pi)
+        # Almacenamiento principal: SQLite en el disco del servidor
+        self.db_path = os.getenv('DB_PATH', 'data/gastos.db')
+
+        # Zona horaria del usuario: define "hoy", la semana y el mes
+        self.timezone = os.getenv('TIMEZONE', 'Asia/Dubai')
+        try:
+            from zoneinfo import ZoneInfo
+            ZoneInfo(self.timezone)
+        except Exception:
+            raise ValueError(f"TIMEZONE inválida: {self.timezone!r}")
+
+        self.currency = os.getenv('CURRENCY', 'AED')
+
+        # Google Sheets: espejo OPCIONAL. Sin SPREADSHEET_ID el bot funciona solo con SQLite.
+        self.spreadsheet_id = os.getenv('SPREADSHEET_ID', '').strip()
+        self.sheet_name = os.getenv('SHEET_NAME', 'Gastos')
         self.google_credentials_json = os.getenv('GOOGLE_CREDENTIALS_JSON', '')
         self.google_credentials_path = os.getenv('GOOGLE_CREDENTIALS_PATH', '')
-        if not self.google_credentials_json and not self.google_credentials_path:
+        if self.spreadsheet_id and not self.google_credentials_json and not self.google_credentials_path:
             raise ValueError(
-                "Se requiere GOOGLE_CREDENTIALS_JSON (contenido del JSON) "
-                "o GOOGLE_CREDENTIALS_PATH (ruta al archivo)"
+                "SPREADSHEET_ID está definido: se requiere GOOGLE_CREDENTIALS_JSON "
+                "o GOOGLE_CREDENTIALS_PATH para escribir el espejo en Sheets"
             )
-
-        self.spreadsheet_id = self._get_required_env('SPREADSHEET_ID')
-        self.sheet_name = os.getenv('SHEET_NAME', 'Gastos')
 
         # Parsear categorías como lista
         categories_str = os.getenv(

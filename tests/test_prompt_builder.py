@@ -33,3 +33,9 @@ def test_prompt_requests_array():
 def test_prompt_mentions_multiple_expenses():
     prompt = build_prompt("cafe 80", CATEGORIES)
     assert "múltiples" in prompt or "multiple" in prompt.lower()
+
+
+def test_prompt_uses_given_today():
+    from datetime import date
+    prompt = build_prompt("cafe 80", CATEGORIES, today=date(2027, 1, 2))
+    assert "2027-01-02" in prompt
