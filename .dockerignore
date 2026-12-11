@@ -7,3 +7,5 @@ __pycache__
 tests/
 logs/
 *.log
+data/
+_to_delete/
