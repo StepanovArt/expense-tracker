@@ -24,7 +24,7 @@ class Config:
 
         # Gemini
         self.gemini_api_key = os.getenv('GEMINI_API_KEY', '')
-        self.gemini_model = os.getenv('GEMINI_MODEL', 'gemini-2.0-flash')
+        self.gemini_model = os.getenv('GEMINI_MODEL', 'gemini-3.6-flash')
 
         # Almacenamiento principal: SQLite en el disco del servidor
         self.db_path = os.getenv('DB_PATH', 'data/gastos.db')
